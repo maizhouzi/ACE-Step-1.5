@@ -14,6 +14,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.optim import AdamW
+
+try:
+    from bitsandbytes.optim import AdamW8bit
+    BNB_AVAILABLE = True
+except ImportError:
+    BNB_AVAILABLE = False
+
+import gc
+
+# Performance optimizations
+torch.set_float32_matmul_precision('high')
+torch.backends.cudnn.benchmark = True
+from torch.utils.checkpoint import checkpoint as activation_checkpoint
 from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, LinearLR, SequentialLR
 
 try:
@@ -134,45 +147,42 @@ class PreprocessedLoRAModule(nn.Module):
         Returns:
             Loss tensor (float32 for stable backward)
         """
-        # Use autocast for bf16 mixed precision training
-        with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
-            # Get tensors from batch (already on device from Fabric dataloader)
-            target_latents = batch["target_latents"].to(self.device)  # x0
-            attention_mask = batch["attention_mask"].to(self.device)
-            encoder_hidden_states = batch["encoder_hidden_states"].to(self.device)
-            encoder_attention_mask = batch["encoder_attention_mask"].to(self.device)
-            context_latents = batch["context_latents"].to(self.device)
-            
-            bsz = target_latents.shape[0]
-            
-            # Flow matching: sample noise x1 and interpolate with data x0
+        # Get tensors from batch (already on device from Fabric dataloader)
+        target_latents = batch["target_latents"].to(self.device)  # x0
+        attention_mask = batch["attention_mask"].to(self.device)
+        encoder_hidden_states = batch["encoder_hidden_states"].to(self.device)
+        encoder_attention_mask = batch["encoder_attention_mask"].to(self.device)
+        context_latents = batch["context_latents"].to(self.device)
+        
+        bsz = target_latents.shape[0]
+        
+        # Prepare noise and interpolation (no grad needed for these)
+        with torch.no_grad():
             x1 = torch.randn_like(target_latents)  # Noise
-            x0 = target_latents  # Data
             
             # Sample timesteps from discrete turbo shift=3 schedule (8 steps)
             t, r = sample_discrete_timestep(bsz, self.device, torch.bfloat16)
             t_ = t.unsqueeze(-1).unsqueeze(-1)
             
             # Interpolate: x_t = t * x1 + (1 - t) * x0
-            xt = t_ * x1 + (1.0 - t_) * x0
+            xt = t_ * x1 + (1.0 - t_) * target_latents
             
-            # Forward through decoder (distilled turbo model, no CFG)
-            decoder_outputs = self.model.decoder(
-                hidden_states=xt,
-                timestep=t,
-                timestep_r=t,
-                attention_mask=attention_mask,
-                encoder_hidden_states=encoder_hidden_states,
-                encoder_attention_mask=encoder_attention_mask,
-                context_latents=context_latents,
-            )
-            
-            # Flow matching loss: predict the flow field v = x1 - x0
-            flow = x1 - x0
-            diffusion_loss = F.mse_loss(decoder_outputs[0], flow)
+            # Pre-compute flow target
+            flow = x1 - target_latents
         
-        # Convert loss to float32 for stable backward pass
-        diffusion_loss = diffusion_loss.float()
+        # Forward through decoder (distilled turbo model, no CFG)
+        decoder_outputs = self.model.decoder(
+            hidden_states=xt,
+            timestep=t,
+            timestep_r=t,
+            attention_mask=attention_mask,
+            encoder_hidden_states=encoder_hidden_states,
+            encoder_attention_mask=encoder_attention_mask,
+            context_latents=context_latents,
+        )
+        
+        # Flow matching loss: predict the flow field v = x1 - x0
+        diffusion_loss = F.mse_loss(decoder_outputs[0].float(), flow.float())
         
         self.training_losses.append(diffusion_loss.item())
         
@@ -269,6 +279,8 @@ class LoRATrainer:
             yield 0, 0.0, f"❌ Training failed: {str(e)}"
         finally:
             self.is_training = False
+            # Always restore offloaded components
+            self._restore_offloaded_components()
     
     def _train_with_fabric(
         self,
@@ -291,14 +303,41 @@ class LoRATrainer:
         
         # Initialize Fabric
         self.fabric = Fabric(
-            accelerator="auto",
+            accelerator="cuda",
             devices=1,
+            strategy="auto",
             precision=precision,
             loggers=[tb_logger],
         )
         self.fabric.launch()
         
         yield 0, 0.0, f"🚀 Starting training (precision: {precision})..."
+        
+        # === VRAM Optimization: Offload unused model components to CPU ===
+        # Training only uses the decoder, so move everything else to CPU
+        vram_saved_components = []
+        
+        # Offload model sub-modules that are not needed for training
+        for component_name in ['encoder', 'tokenizer', 'detokenizer']:
+            component = getattr(self.module.model, component_name, None)
+            if component is not None:
+                component.to('cpu')
+                vram_saved_components.append(component_name)
+        
+        # Offload handler's VAE and text encoder if present
+        if hasattr(self.dit_handler, 'vae') and self.dit_handler.vae is not None:
+            self.dit_handler.vae.to('cpu')
+            vram_saved_components.append('vae')
+        if hasattr(self.dit_handler, 'text_encoder') and self.dit_handler.text_encoder is not None:
+            self.dit_handler.text_encoder.to('cpu')
+            vram_saved_components.append('text_encoder')
+        
+        # Force garbage collection and clear CUDA cache
+        gc.collect()
+        torch.cuda.empty_cache()
+        
+        if vram_saved_components:
+            yield 0, 0.0, f"💾 Offloaded to CPU: {', '.join(vram_saved_components)} (saving VRAM)"
         
         # Get dataloader
         train_loader = data_module.train_dataloader()
@@ -312,11 +351,20 @@ class LoRATrainer:
         
         yield 0, 0.0, f"🎯 Training {sum(p.numel() for p in trainable_params):,} parameters"
         
-        optimizer = AdamW(
-            trainable_params,
-            lr=self.training_config.learning_rate,
-            weight_decay=self.training_config.weight_decay,
-        )
+        if BNB_AVAILABLE:
+            optimizer = AdamW8bit(
+                trainable_params,
+                lr=self.training_config.learning_rate,
+                weight_decay=self.training_config.weight_decay,
+            )
+            logger.info("Using AdamW8bit optimizer (bitsandbytes)")
+        else:
+            optimizer = AdamW(
+                trainable_params,
+                lr=self.training_config.learning_rate,
+                weight_decay=self.training_config.weight_decay,
+            )
+            logger.info("bitsandbytes not available, using standard AdamW optimizer")
         
         # Calculate total steps
         total_steps = len(train_loader) * self.training_config.max_epochs // self.training_config.gradient_accumulation_steps
@@ -346,6 +394,22 @@ class LoRATrainer:
         # Convert model to bfloat16 (entire model for consistent dtype)
         self.module.model = self.module.model.to(torch.bfloat16)
 
+        # Enable gradient checkpointing to reduce activation memory
+        if self.training_config.gradient_checkpointing:
+            decoder_to_check = self.module.model.decoder
+            # Handle PEFT wrapped models
+            if hasattr(decoder_to_check, 'base_model'):
+                base = decoder_to_check.base_model
+                if hasattr(base, 'model'):
+                    base = base.model
+            else:
+                base = decoder_to_check
+            if hasattr(base, 'gradient_checkpointing_enable'):
+                base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                logger.info("Gradient checkpointing enabled (saves VRAM, slightly slower)")
+            else:
+                logger.info("Model does not support gradient_checkpointing_enable, skipping")
+        
         # Setup with Fabric - only the decoder (which has LoRA)
         self.module.model.decoder, optimizer = self.fabric.setup(self.module.model.decoder, optimizer)
         train_loader = self.fabric.setup_dataloaders(train_loader)
@@ -416,7 +480,8 @@ class LoRATrainer:
 
         self.module.model.decoder.train()
 
-        for epoch in range(start_epoch, self.training_config.max_epochs):
+        try:
+          for epoch in range(start_epoch, self.training_config.max_epochs):
             epoch_loss = 0.0
             num_batches = 0
             epoch_start_time = time.time()
@@ -446,7 +511,7 @@ class LoRATrainer:
                     
                     optimizer.step()
                     scheduler.step()
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)  # More memory efficient
                     
                     global_step += 1
                     
@@ -483,9 +548,31 @@ class LoRATrainer:
                 )
                 yield global_step, avg_epoch_loss, f"💾 Checkpoint saved at epoch {epoch+1}"
 
+        except KeyboardInterrupt:
+            logger.warning("KeyboardInterrupt caught during training - saving emergency checkpoint...")
+            # Save emergency checkpoint so training can be resumed
+            try:
+                emergency_dir = os.path.join(self.training_config.output_dir, "checkpoints", f"interrupted_epoch_{epoch+1}_step_{global_step}")
+                save_training_checkpoint(
+                    self.module.model,
+                    optimizer,
+                    scheduler,
+                    epoch,
+                    global_step,
+                    emergency_dir,
+                )
+                yield global_step, accumulated_loss / max(accumulation_step, 1), f"⚠️ Interrupted! Emergency checkpoint saved at step {global_step}. Training can be resumed."
+            except Exception as save_err:
+                logger.error(f"Failed to save emergency checkpoint: {save_err}")
+                yield global_step, accumulated_loss / max(accumulation_step, 1), f"⚠️ Interrupted at step {global_step}. Failed to save checkpoint: {save_err}"
+            return
+
         # Save final model
         final_path = os.path.join(self.training_config.output_dir, "final")
         save_lora_weights(self.module.model, final_path)
+        
+        # Restore offloaded components back to GPU for inference
+        self._restore_offloaded_components()
         
         final_loss = self.module.training_losses[-1] if self.module.training_losses else 0.0
         yield global_step, final_loss, f"✅ Training complete! LoRA saved to {final_path}"
@@ -508,11 +595,18 @@ class LoRATrainer:
             yield 0, 0.0, "❌ No trainable parameters found!"
             return
         
-        optimizer = AdamW(
-            trainable_params,
-            lr=self.training_config.learning_rate,
-            weight_decay=self.training_config.weight_decay,
-        )
+        if BNB_AVAILABLE:
+            optimizer = AdamW8bit(
+                trainable_params,
+                lr=self.training_config.learning_rate,
+                weight_decay=self.training_config.weight_decay,
+            )
+        else:
+            optimizer = AdamW(
+                trainable_params,
+                lr=self.training_config.learning_rate,
+                weight_decay=self.training_config.weight_decay,
+            )
         
         total_steps = len(train_loader) * self.training_config.max_epochs // self.training_config.gradient_accumulation_steps
         warmup_steps = min(self.training_config.warmup_steps, max(1, total_steps // 10))
@@ -547,7 +641,7 @@ class LoRATrainer:
                     torch.nn.utils.clip_grad_norm_(trainable_params, self.training_config.max_grad_norm)
                     optimizer.step()
                     scheduler.step()
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)  # More memory efficient
                     global_step += 1
                     
                     if global_step % self.training_config.log_every_n_steps == 0:
@@ -573,6 +667,33 @@ class LoRATrainer:
         final_loss = self.module.training_losses[-1] if self.module.training_losses else 0.0
         yield global_step, final_loss, f"✅ Training complete! LoRA saved to {final_path}"
     
+    def _restore_offloaded_components(self):
+        """Restore model components that were offloaded to CPU during training."""
+        try:
+            device = self.dit_handler.device
+            dtype = self.dit_handler.dtype
+            
+            # Restore model sub-modules
+            if self.module and self.module.model:
+                for component_name in ['encoder', 'tokenizer', 'detokenizer']:
+                    component = getattr(self.module.model, component_name, None)
+                    if component is not None:
+                        component.to(device).to(dtype)
+            
+            # Restore handler components
+            if hasattr(self.dit_handler, 'vae') and self.dit_handler.vae is not None:
+                self.dit_handler.vae.to(device)
+            if hasattr(self.dit_handler, 'text_encoder') and self.dit_handler.text_encoder is not None:
+                self.dit_handler.text_encoder.to(device)
+            
+            gc.collect()
+            torch.cuda.empty_cache()
+            logger.info("Restored offloaded components to GPU")
+        except Exception as e:
+            logger.warning(f"Failed to restore some components: {e}")
+    
     def stop(self):
         """Stop training."""
         self.is_training = False
+        # Restore offloaded components when training is stopped
+        self._restore_offloaded_components()

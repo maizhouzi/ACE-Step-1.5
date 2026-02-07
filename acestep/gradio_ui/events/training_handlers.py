@@ -551,6 +551,24 @@ def start_training(
         
         yield f"🚀 Starting training from {tensor_dir}...", "", loss_data, training_state
         
+        # Auto-detect latest checkpoint for resume
+        resume_from = None
+        checkpoints_dir = os.path.join(lora_output_dir, "checkpoints")
+        if os.path.exists(checkpoints_dir):
+            # Find all epoch_N directories with a training_state.pt file
+            epoch_dirs = []
+            for d in os.listdir(checkpoints_dir):
+                ckpt_path = os.path.join(checkpoints_dir, d)
+                if os.path.isdir(ckpt_path) and os.path.exists(os.path.join(ckpt_path, "training_state.pt")):
+                    epoch_dirs.append(ckpt_path)
+            
+            if epoch_dirs:
+                # Sort by modification time, pick the latest
+                epoch_dirs.sort(key=lambda p: os.path.getmtime(os.path.join(p, "training_state.pt")))
+                resume_from = epoch_dirs[-1]
+                logger.info(f"Auto-detected checkpoint for resume: {resume_from}")
+                yield f"🔄 Found checkpoint: {os.path.basename(resume_from)}, will resume training...", "", loss_data, training_state
+        
         # Create trainer
         trainer = LoRATrainer(
             dit_handler=dit_handler,
@@ -563,7 +581,7 @@ def start_training(
         loss_list = []
         
         # Train with progress updates using preprocessed tensors
-        for step, loss, status in trainer.train_from_preprocessed(tensor_dir, training_state):
+        for step, loss, status in trainer.train_from_preprocessed(tensor_dir, training_state, resume_from=resume_from):
             # Calculate elapsed time and ETA
             elapsed_seconds = time.time() - start_time
             time_info = f"⏱️ Elapsed: {_format_duration(elapsed_seconds)}"
@@ -613,6 +631,11 @@ def start_training(
         
         yield completion_msg, "\n".join(log_lines[-15:]), loss_data, training_state
         
+    except KeyboardInterrupt:
+        logger.warning("KeyboardInterrupt caught in training handler - this may be caused by Windows QuickEdit mode")
+        training_state["is_training"] = False
+        import pandas as pd
+        yield "⚠️ Training interrupted (possible Windows QuickEdit issue). Check lora_output/checkpoints for saved state.", "", pd.DataFrame({"step": [], "loss": []}), training_state
     except Exception as e:
         logger.exception("Training error")
         training_state["is_training"] = False

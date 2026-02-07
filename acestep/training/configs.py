@@ -70,20 +70,21 @@ class TrainingConfig:
     batch_size: int = 1
     gradient_accumulation_steps: int = 4
     max_epochs: int = 100
-    save_every_n_epochs: int = 10
+    save_every_n_epochs: int = 50
     warmup_steps: int = 100
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
     mixed_precision: str = "bf16"  # Fixed: only bf16 supported
+    gradient_checkpointing: bool = True  # Trade compute for VRAM savings
     seed: int = 42
     output_dir: str = "./lora_output"
     
     # Data loading
-    num_workers: int = 4
+    num_workers: int = 0
     pin_memory: bool = True
     
     # Logging
-    log_every_n_steps: int = 10
+    log_every_n_steps: int = 50
     
     def to_dict(self):
         """Convert to dictionary."""
@@ -99,6 +100,7 @@ class TrainingConfig:
             "weight_decay": self.weight_decay,
             "max_grad_norm": self.max_grad_norm,
             "mixed_precision": self.mixed_precision,
+            "gradient_checkpointing": self.gradient_checkpointing,
             "seed": self.seed,
             "output_dir": self.output_dir,
             "num_workers": self.num_workers,

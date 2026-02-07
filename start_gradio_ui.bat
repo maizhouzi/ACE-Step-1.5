@@ -3,6 +3,11 @@ setlocal enabledelayedexpansion
 REM ACE-Step Gradio Web UI Launcher
 REM This script launches the Gradio web interface for ACE-Step
 
+REM Disable QuickEdit mode to prevent accidental KeyboardInterrupt
+REM When QuickEdit is enabled, clicking the CMD window pauses the process
+REM and can cause spurious CTRL+C signals during long-running training
+powershell -Command "$sig = '[DllImport(\"kernel32.dll\")] public static extern bool SetConsoleMode(IntPtr hConsoleHandle, int mode);[DllImport(\"kernel32.dll\")] public static extern IntPtr GetStdHandle(int handle);'; $t = Add-Type -MemberDefinition $sig -Name 'WinAPI' -PassThru; $h = $t::GetStdHandle(-10); $t::SetConsoleMode($h, 0x0080)" >nul 2>&1
+
 REM ==================== Configuration ====================
 REM Uncomment and modify the parameters below as needed
 
@@ -13,11 +18,11 @@ REM set SERVER_NAME=0.0.0.0
 REM set SHARE=--share
 
 REM UI language: en, zh, he, ja
-set LANGUAGE=en
+set LANGUAGE=zh
 
 REM Model settings
 set CONFIG_PATH=--config_path acestep-v15-turbo
-set LM_MODEL_PATH=--lm_model_path acestep-5Hz-lm-0.6B
+REM set LM_MODEL_PATH=--lm_model_path acestep-5Hz-lm-0.6B
 REM set OFFLOAD_TO_CPU=--offload_to_cpu true
 
 REM LLM (Language Model) initialization settings
@@ -27,13 +32,13 @@ REM   - >6GB VRAM: LLM enabled
 REM Values: auto (default), true (force enable), false (force disable)
 REM set INIT_LLM=--init_llm auto
 REM set INIT_LLM=--init_llm true
-REM set INIT_LLM=--init_llm false
+set INIT_LLM=--init_llm false
 
 REM Download source settings
 REM Preferred download source: auto (default), huggingface, or modelscope
 REM set DOWNLOAD_SOURCE=--download-source modelscope
 REM set DOWNLOAD_SOURCE=--download-source huggingface
-set DOWNLOAD_SOURCE=
+set DOWNLOAD_SOURCE=--download-source modelscope
 
 REM Update check settings (for portable package users with PortableGit)
 REM Check for updates from GitHub before starting
@@ -41,8 +46,8 @@ set CHECK_UPDATE=false
 REM set CHECK_UPDATE=true
 
 REM Auto-initialize models on startup
-set INIT_SERVICE=--init_service true
-
+REM set INIT_SERVICE=--init_service true
+REM set INIT_SERVICE=--init_service true
 REM API settings (enable REST API alongside Gradio)
 REM set ENABLE_API=--enable-api
 REM set API_KEY=--api-key sk-your-secret-key

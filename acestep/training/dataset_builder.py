@@ -9,6 +9,7 @@ Provides functionality to:
 """
 
 import os
+import gc
 import json
 import uuid
 from datetime import datetime
@@ -946,6 +947,9 @@ class DatasetBuilder:
 
         target_sample_rate = 48000
 
+        # Count skipped samples (already preprocessed)
+        skip_count = 0
+
         # Determine which samples use genre based on ratio (for samples without override)
         # genre_ratio: 0 = all caption, 100 = all genre
         genre_ratio = self.metadata.genre_ratio
@@ -962,6 +966,14 @@ class DatasetBuilder:
             try:
                 if progress_callback:
                     progress_callback(f"Preprocessing {i+1}/{len(labeled_samples)}: {sample.filename}")
+
+                # Skip if already preprocessed
+                output_path = os.path.join(output_dir, f"{sample.id}.pt")
+                if os.path.exists(output_path):
+                    output_paths.append(output_path)
+                    success_count += 1
+                    skip_count += 1
+                    continue
 
                 # Determine if this sample uses genre (per-sample override > global ratio)
                 use_genre = i in genre_indices
@@ -986,13 +998,17 @@ class DatasetBuilder:
                     audio = audio[:, :max_samples]
                 
                 # Add batch dimension: [2, T] -> [1, 2, T]
-                audio = audio.unsqueeze(0).to(device).to(vae.dtype)
+                audio = audio.unsqueeze(0)
                 
                 # Step 2: VAE encode audio to get target_latents
+                # Use tiled_encode for memory-efficient encoding (avoids VRAM spike on long audio)
                 with torch.no_grad():
-                    latent = vae.encode(audio).latent_dist.sample()
+                    latent = dit_handler.tiled_encode(audio, offload_latent_to_cpu=True)
+                    # latent is on CPU from tiled_encode, move to device for further processing
                     # [1, 64, T_latent] -> [1, T_latent, 64]
-                    target_latents = latent.transpose(1, 2).to(dtype)
+                    target_latents = latent.to(device).transpose(1, 2).to(dtype)
+                
+                del audio, latent  # Free memory immediately
                 
                 latent_length = target_latents.shape[1]
                 
@@ -1120,11 +1136,22 @@ class DatasetBuilder:
                 output_paths.append(output_path)
                 success_count += 1
                 
+                # Free GPU memory between samples
+                del target_latents, attention_mask, encoder_hidden_states, encoder_attention_mask
+                del context_latents, text_hidden_states, lyric_hidden_states, output_data
+                del src_latents, chunk_masks
+                if (i + 1) % 5 == 0:
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                
             except Exception as e:
                 logger.exception(f"Error preprocessing {sample.filename}")
                 fail_count += 1
                 if progress_callback:
                     progress_callback(f"❌ Failed: {sample.filename}: {str(e)}")
+                # Clean up on failure too
+                gc.collect()
+                torch.cuda.empty_cache()
         
         # Save manifest file listing all preprocessed samples
         manifest = {
@@ -1137,6 +1164,8 @@ class DatasetBuilder:
             json.dump(manifest, f, indent=2)
         
         status = f"✅ Preprocessed {success_count}/{len(labeled_samples)} samples to {output_dir}"
+        if skip_count > 0:
+            status += f" ({skip_count} skipped, already exists)"
         if fail_count > 0:
             status += f" ({fail_count} failed)"
         
